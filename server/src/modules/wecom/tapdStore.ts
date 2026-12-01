@@ -4,6 +4,13 @@ import type { ResolvedTapdContext } from "../../services/tapd/resolveContext.js"
 import type { WecomSession } from "./types.js";
 import { parseTapdUrl } from "../../services/tapd/tapdClient.js";
 
+export interface ConversationStory {
+  workspaceId: string;
+  storyId: string;
+  title: string;
+  description?: string;
+}
+
 export interface TapdSnapshot {
   snapshotId: string;
   context: Omit<ResolvedTapdContext, "sourceHtml">;
@@ -17,7 +24,26 @@ export function initTapdStore(): void {
     session_key TEXT NOT NULL REFERENCES wecom_sessions(session_key),
     workspace_id TEXT NOT NULL, item_type TEXT NOT NULL, item_id TEXT NOT NULL, snapshot TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS wecom_tapd_item_idx ON wecom_tapd_contexts(session_key, workspace_id, item_type, item_id);`);
+  CREATE INDEX IF NOT EXISTS wecom_tapd_item_idx ON wecom_tapd_contexts(session_key, workspace_id, item_type, item_id);
+  CREATE TABLE IF NOT EXISTS wecom_recent_stories (
+    conversation_id TEXT PRIMARY KEY REFERENCES wecom_topics(conversation_id),
+    session_key TEXT NOT NULL REFERENCES wecom_sessions(session_key),
+    workspace_id TEXT NOT NULL, story_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT
+  );`);
+}
+
+export function getRecentStory(session: WecomSession): ConversationStory | undefined {
+  return getDatabase().prepare(`SELECT workspace_id AS workspaceId, story_id AS storyId,
+    title, description FROM wecom_recent_stories WHERE conversation_id = ? AND session_key = ?`)
+    .get(session.conversation_id, session.session_key) as ConversationStory | undefined;
+}
+
+export function rememberStory(session: WecomSession, story: ConversationStory): void {
+  getDatabase().prepare(`INSERT INTO wecom_recent_stories (conversation_id, session_key, workspace_id, story_id, title, description)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(conversation_id) DO UPDATE SET workspace_id = excluded.workspace_id, story_id = excluded.story_id,
+      title = excluded.title, description = excluded.description`)
+    .run(session.conversation_id, session.session_key, story.workspaceId, story.storyId, story.title, story.description ?? null);
 }
 
 export function findTapdTopic(session: WecomSession, workspaceId: string, itemType: string, itemId: string): string | undefined {

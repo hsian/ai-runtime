@@ -10,7 +10,7 @@ import { createConversationActions, parseConfirmationButton, readConfirmationCli
 import { parseCurrentReleaseRequest, ProjectReadPreparationError, runDirectConversation } from "./directConversation.js";
 import { downloadMessageImages, extractMessageContent, WECOM_IMAGE_MAX_BYTES } from "./messageImages.js";
 import type { ResponseCoordinator } from "./responseCoordinator.js";
-import { getSession, hasMessage, recordChatExchange, rememberMessage } from "./sessionStore.js";
+import { getConversationHistory, getSession, hasMessage, recordChatExchange, rememberMessage } from "./sessionStore.js";
 import { extractTapdLink, prepareTapdMessage } from "./tapdBridge.js";
 
 const progressReplies = ["我看看。", "稍等一下。", "别急，正在处理。", "莫慌，我看下。"];
@@ -143,9 +143,14 @@ export function createDirectMessageHandler(client: WSClient, options: WecomConfi
               ? { text: "", proposal: { action: "release", jobId: session.active_job_id, targetBranch: branch } }
               : { text: "当前会话没有选中的任务。你想把哪次修改合并过去？" };
           } else {
+            let previousTopicHistory: ReturnType<typeof getConversationHistory> | undefined;
             if (extractTapdLink(message)) {
               failure = "这次没读到 TAPD 资料，请检查链接后再试。";
+              const previousSession = { ...session };
               await prepareTapd(session, message);
+              if (previousSession.conversation_id !== session.conversation_id) {
+                previousTopicHistory = getConversationHistory(previousSession).slice(-4);
+              }
             }
             failure = "这次没能读取你发的图片，请重发一下。";
             const images = await downloadMessageImages(client, extracted.images);
@@ -154,13 +159,13 @@ export function createDirectMessageHandler(client: WSClient, options: WecomConfi
             if (stopped) return;
             failure = "这次没能完成回复，请稍后再试。";
             const agentStarted = Date.now();
-            result = await converse(session, projectId, message, attachments);
+            result = await converse(session, projectId, message, attachments, undefined, undefined, previousTopicHistory);
             logOperation({ action: "wecom_conversation_agent", status: "success", durationMs: Date.now() - agentStarted });
           }
           if (stopped) return;
-          const action = result.proposal ? actions.offer(session, projectId, result.proposal, message) : undefined;
+          const action = result.proposal ? actions.offer(session, projectId, result.proposal, message, result.storyEdit) : undefined;
           const text = [result.text, action?.text].filter(Boolean).join("\n\n");
-          recordChatExchange(session, message, result.proposal?.action === "create_story" ? action?.text : result.text,
+          recordChatExchange(session, message, result.proposal?.action === "create_story" || result.proposal?.action === "edit_story" ? action?.text : result.text,
             "conversation", false);
           const cardId = action?.card?.task_id;
           const ready = send(text, action?.card);

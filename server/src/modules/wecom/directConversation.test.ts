@@ -13,6 +13,7 @@ process.env.OPERATION_LOG_ENABLED = "false";
 Object.assign(process.env, { TAPD_CLIENT_ID: "test", TAPD_CLIENT_SECRET: "test", TAPD_WORKSPACE_ID: "123",
   TAPD_WORKSPACES: "123:村财项目,456:产权项目", TAPD_API_BASE: "https://tapd.invalid", WECOM_FORMA_ORIGIN: "http://forma.invalid:6060" });
 const store = await import("./sessionStore.js");
+const { getRecentStory, rememberStory } = await import("./tapdStore.js");
 const { closeDatabase } = await import("../../services/database.js");
 const { createUser } = await import("../../services/auth.js");
 const { createJob, getJob, updateJob } = await import("../../services/jobStore.js");
@@ -103,8 +104,68 @@ test("a natural-language request can be clarified and creates exactly one TAPD s
     assert.match(await notice, /TAPD 需求已创建。\n\[打开需求\]\(https:\/\/www\.tapd\.cn\/tapd_fe\/123\/story\/detail\/1012345678901234567\)/);
     assert.deepEqual(posts, [{ workspace_id: "123", name: "导出增加日期筛选", creator: "TAPD作者",
       description: "支持金额 &lt; 100<br>并按日期筛选" }]);
+    const session = store.getSession(options.botId, "alice", "alice", options.projectId);
+    assert.equal(getRecentStory(session)?.storyId, "1012345678901234567");
   } finally { handler.stop(); }
 });
+
+test("editing a story previews only the changes, retains rich text, and refuses to overwrite a newer version",
+  { timeout: 17_000 }, async t => {
+    createUser({ username: "story-editor", displayName: "测试编辑", tapdOwnerName: "TAPD编辑", password: "test-only", role: "member" });
+    const settings = { ...options, workbenchRecipients: { "story-editor": "alice" } };
+    const session = store.getSession(options.botId, "edit-group", "alice", options.projectId);
+    const storyId = "1012345678901234567";
+    let current = { id: storyId, name: "客户端环境", description: '<p>旧内容 &amp; 说明</p><img src="https://www.tapd.cn/example.png">',
+      modified: "2026-12-01 09:00:00" };
+    rememberStory(session, { workspaceId: "123", storyId, title: current.name });
+    const writes: Record<string, string>[] = [];
+    t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+      assert.equal(input.hostname, "tapd.invalid");
+      if (input.pathname === "/tokens/request_token") {
+        return Response.json({ status: 1, data: { access_token: "test", expires_in: 3600 } });
+      }
+      assert.equal(input.pathname, "/stories");
+      if ((init.method ?? "GET") === "GET") {
+        assert.equal(input.searchParams.get("id"), storyId);
+        return Response.json({ status: 1, data: [{ Story: current }] });
+      }
+      const patch = Object.fromEntries(new URLSearchParams(String(init.body)));
+      writes.push(patch);
+      current = { ...current, name: patch.name ?? current.name, description: patch.description ?? current.description };
+      return Response.json({ status: 1, data: { Story: current } });
+    });
+    const actions = createConversationActions(settings);
+    const propose = async (description: object, title?: string) => {
+      const reply = await runDirectConversation(session, options.projectId, "先加吧", [], async (_cwd, input) => {
+        assert.deepEqual(JSON.parse(input).editableStories.map((story: { storyId: string }) => story.storyId), [storyId]);
+        return { summary: `XIAODI_PROPOSAL ${JSON.stringify({ action: "edit_story", workspaceId: "123", storyId, description, title })}` };
+      }, prepareFixtureRepository);
+      assert.equal(reply.proposal?.action, "edit_story", reply.text);
+      assert.ok(reply.storyEdit);
+      return { ...actions.offer(session, options.projectId, reply.proposal, "先加吧", reply.storyEdit), edit: reply.storyEdit };
+    };
+    const submit = (id: string) => {
+      let outcome: Promise<string> | undefined;
+      const event = callback(id, "alice", "edit-group");
+      assert.match(actions.confirm(event, undefined, undefined, (_target, result) => { outcome = result; }) as string, /已确认编辑/);
+      assert.equal(actions.confirm(event), undefined);
+      return outcome!;
+    };
+    const oldHtml = current.description;
+    const offer = await propose({ mode: "append", text: "补充要求 < 100" }, "客户端环境监控");
+    assert.match(offer.text, /追加到正文末尾/);
+    assert.match(offer.text, /客户端环境监控/);
+    assert.deepEqual(writes, []);
+    assert.match(await submit(offer.card!.task_id!), /需求已更新/);
+    assert.deepEqual(writes, [{ workspace_id: "123", id: storyId, name: "客户端环境监控", current_user: "TAPD编辑",
+      description: `${oldHtml}<p>补充要求 &lt; 100</p>` }]);
+    const second = await propose({ mode: "replace_text", before: "旧内容 & 说明", text: "修改说明" });
+    assert.match(second.text, /修改说明/);
+    assert.equal(second.edit.changes.descriptionHtml, current.description.replace("旧内容 &amp; 说明", "修改说明"));
+    current = { ...current, description: current.description + "<p>别人刚加的内容</p>" };
+    assert.match(await submit(second.card!.task_id!), /确认前已被更新/);
+    assert.equal(writes.length, 1);
+  });
 
 test("the conversation calls one read-only agent with concise, owned task facts", async () => {
   const session = store.getSession(options.botId, "direct-group", "alice", options.projectId);

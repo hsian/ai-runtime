@@ -15,6 +15,8 @@ import type { ConversationProposal } from "./directConversation.js";
 import { canModifyCode } from "./permissions.js";
 import { ReleaseBranchNotFoundError, releaseConversationJob } from "./releaseMerge.js";
 import { bindJob, getBinding, getSession } from "./sessionStore.js";
+import { saveStoryEdit, StoryEditError, storyTextSummary, storyUrl, type PreparedStoryEdit } from "./storyEdit.js";
+import { rememberStory, type ConversationStory } from "./tapdStore.js";
 import type { WecomSession } from "./types.js";
 import { accountForSender } from "./workbenchBridge.js";
 
@@ -32,6 +34,12 @@ interface PendingConfirmation {
   branch?: string;
   startedJobId?: string;
   creator?: { accountId: string; name: string };
+  storyEdit?: PreparedStoryEdit;
+}
+
+function rememberSavedStory(session: WecomSession, story: ConversationStory): void {
+  try { rememberStory(session, story); }
+  catch (error) { logOperation({ action: "wecom_remember_tapd_story", status: "failed", tapdItemId: story.storyId, error: String(error) }); }
 }
 
 export function readConfirmationClick(event: EventMessage) {
@@ -73,6 +81,7 @@ export function createConversationActions(options: WecomConfig, operations: {
 } = { executePlannedJob, requestTaskMerge }, now = Date.now) {
   const pending = new Map<string, PendingConfirmation>();
   const releasesInFlight = new Set<string>();
+  const storyEditsInFlight = new Set<string>();
 
   function offerCard(item: Omit<PendingConfirmation, "expires">, text: string, title: string, desc: string, button: string) {
     for (const [key, value] of pending) {
@@ -95,24 +104,35 @@ export function createConversationActions(options: WecomConfig, operations: {
   }
 
   return {
-    offer(session: WecomSession, projectId: string, proposal: ConversationProposal, message = ""): { card?: TemplateCard; text: string } {
-      if (proposal.action === "create_story") {
+    offer(session: WecomSession, projectId: string, proposal: ConversationProposal, message = "",
+      storyEdit?: PreparedStoryEdit): { card?: TemplateCard; text: string } {
+      if (proposal.action === "create_story" || proposal.action === "edit_story") {
         for (const [id, item] of pending) {
-          if (item.session.session_key === session.session_key && item.proposal.action === "create_story") pending.delete(id);
+          if (item.session.session_key === session.session_key
+            && (item.proposal.action === "create_story" || item.proposal.action === "edit_story")) pending.delete(id);
         }
         const account = accountForSender(options, session.user_id);
         const creator = account?.tapd_owner_name.trim();
-        if (!account || !creator) return { text: "请先将企微身份绑定到有效的工作台账号，再创建 TAPD 需求。" };
+        if (!account || !creator) return { text: "请先将企微身份绑定到有效的工作台账号，再保存 TAPD 需求。" };
         if (!isTapdConfigured()) return { text: "服务端尚未配置 TAPD，请联系管理员。" };
         const { workspaces } = getTapdConfig();
         const workspace = workspaces.find(item => item.id === proposal.workspaceId);
+        const actor = { accountId: account.id, name: creator };
+        if (proposal.action === "edit_story") {
+          if (!workspace || !storyEdit || storyEdit.target.workspaceId !== workspace.id || storyEdit.target.storyId !== proposal.storyId) {
+            return { text: "没有可保存的需求改动，请重新发起编辑。" };
+          }
+          const text = `**待确认的 TAPD 需求编辑**\n\n项目：${workspace.name || workspace.id}\n需求：[${storyEdit.original.title}](${storyUrl(workspace.id, proposal.storyId)})\n变更人：${creator}\n\n${storyEdit.preview}`;
+          return offerCard({ session, projectId, proposal, creator: actor, storyEdit },
+            text, "确认编辑 TAPD 需求", storyEdit.original.title, "保存修改");
+        }
         if (!workspace || !proposal.title) {
           const missing = [!workspace && "TAPD 项目", !proposal.title && "标题或具体需求内容"].filter(Boolean);
           const choices = workspace ? "" : `\n可选项目：${workspaces.map(item => `${item.name || item.id}（${item.id}）`).join("、")}`;
           return { text: `请补充${missing.join("和")}。${choices}` };
         }
         const text = `**待确认的 TAPD 需求**\n\n项目：${workspace.name || workspace.id}（${workspace.id}）\n创建人：${creator}\n标题：${proposal.title}\n\n描述：\n${proposal.description || "未填写"}`;
-        return offerCard({ session, projectId, proposal, creator: { accountId: account.id, name: creator } },
+        return offerCard({ session, projectId, proposal, creator: actor },
           text, "确认创建 TAPD 需求", proposal.title, "创建");
       }
       if (!canModifyCode(options, session.user_id)) return { text: "当前账号没有代码执行或合并权限。" };
@@ -188,22 +208,45 @@ export function createConversationActions(options: WecomConfig, operations: {
       pending.delete(id);
       if (item.expires <= now()) return "这张确认卡已过期，请重新说明要处理的事项。";
       const { projectId, proposal } = item;
-      if (proposal.action === "create_story") {
-        if (action === CANCEL_KEY) return "已取消创建 TAPD 需求。";
+      if (proposal.action === "create_story" || proposal.action === "edit_story") {
+        const editing = proposal.action === "edit_story";
+        if (action === CANCEL_KEY) return editing ? "已取消编辑 TAPD 需求。" : "已取消创建 TAPD 需求。";
         const account = accountForSender(options, sender);
         const creator = item.creator;
         if (!creator || account?.id !== creator.accountId || account.tapd_owner_name.trim() !== creator.name) {
-          return "工作台账号绑定已变更，请重新发起创建需求。";
+          return "工作台账号绑定已变更，请重新发起操作。";
         }
         const session = getSession(options.botId, target, sender, projectId);
-        if (session.conversation_id !== item.session.conversation_id) return "当前话题已变更，请重新发起创建需求。";
+        if (session.conversation_id !== item.session.conversation_id) return "当前话题已变更，请重新发起操作。";
+        if (editing) {
+          const edit = item.storyEdit;
+          if (!edit) return "编辑草稿已失效，请重新发起编辑。";
+          const { workspaceId, storyId } = edit.target;
+          const key = `${workspaceId}:${storyId}`;
+          if (storyEditsInFlight.has(key)) return "这条需求正在保存，请等保存结果后再编辑。";
+          storyEditsInFlight.add(key);
+          const log = { action: "wecom_edit_tapd_story", ownerId: session.owner_id, workspaceId, tapdItemId: storyId };
+          const completion = saveStoryEdit(edit, creator.name).then(story => {
+            const html = story.description ?? edit.changes.descriptionHtml ?? edit.original.html;
+            rememberSavedStory(session, { workspaceId, storyId, title: story.name || edit.changes.title || edit.original.title,
+              description: storyTextSummary(html) });
+            logOperation({ ...log, status: "success" });
+            return `TAPD 需求已更新。\n[打开需求](${storyUrl(workspaceId, storyId)})`;
+          }).catch(error => {
+            logOperation({ ...log, status: "failed", error: String(error) });
+            return error instanceof StoryEditError ? error.message : "这次未能确认 TAPD 需求是否保存成功，请打开需求核对后再试。";
+          }).finally(() => storyEditsInFlight.delete(key));
+          onCompletion?.(target, completion);
+          return "已确认编辑，保存结果稍后通知你。";
+        }
         const { workspaceId, title, description } = proposal;
         if (!workspaceId || !title) return "需求草稿缺少项目或标题，请重新发起创建需求。";
         const log = { action: "wecom_create_tapd_story", ownerId: session.owner_id, workspaceId };
         const completion = Promise.resolve().then(async () => {
           const story = await createStory({ workspaceId, title, description, creator: creator.name });
+          rememberSavedStory(session, { workspaceId, storyId: story.id, title: story.name || title, description });
           logOperation({ ...log, status: "success", tapdItemId: story.id });
-          return `TAPD 需求已创建。\n[打开需求](https://www.tapd.cn/tapd_fe/${workspaceId}/story/detail/${story.id})`;
+          return `TAPD 需求已创建。\n[打开需求](${storyUrl(workspaceId, story.id)})`;
         }).catch(error => {
           logOperation({ ...log, status: "failed", error: String(error) });
           return "这次未能确认 TAPD 需求是否创建成功，请在 TAPD 核对后再试，避免重复创建。";

@@ -19,6 +19,7 @@ export interface TapdStory {
   id: string;
   name: string;
   description?: string;
+  modified?: string;
   status?: string;
   owner?: string;
   priority_label?: string;
@@ -289,6 +290,11 @@ export async function listStoryTasks(storyId: string, workspaceId: string, cfg: 
   return fetchAllPages<TapdTask>(cfg, "/tasks", { workspace_id: workspaceId, story_id: storyId, order: "id ASC" }, "Task");
 }
 
+export function storyTextToHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/\r\n?|\n/g, "<br>");
+}
+
 export async function createStory(
   input: { workspaceId: string; title: string; description?: string; creator: string },
   cfg: TapdConfig = getTapdConfig()
@@ -299,14 +305,32 @@ export async function createStory(
   const body = await tapdPost<{ Story?: TapdStory }>(cfg, "/stories", {
     workspace_id: input.workspaceId,
     name: input.title,
-    description: input.description?.replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/\r\n?|\n/g, "<br>"),
+    description: input.description === undefined ? undefined : storyTextToHtml(input.description),
     creator: input.creator,
   });
   const story = body.data?.Story;
   if (!story?.id || typeof story.id !== "string" || !/^\d+$/.test(story.id)) {
     throw new Error("TAPD 未返回有效的需求 ID");
   }
+  return story;
+}
+
+export async function updateStory(
+  input: { workspaceId: string; storyId: string; title?: string; descriptionHtml?: string; operator: string },
+  cfg: TapdConfig = getTapdConfig()
+): Promise<TapdStory> {
+  if (!/^\d+$/.test(input.storyId) || !cfg.workspaces.some(workspace => workspace.id === input.workspaceId)) {
+    throw new Error("TAPD 需求或项目无效");
+  }
+  const body = await tapdPost<{ Story?: TapdStory }>(cfg, "/stories", {
+    workspace_id: input.workspaceId,
+    id: input.storyId,
+    name: input.title,
+    description: input.descriptionHtml,
+    current_user: input.operator,
+  });
+  const story = body.data?.Story;
+  if (!story || story.id !== input.storyId) throw new Error("TAPD 未返回已更新的需求");
   return story;
 }
 
