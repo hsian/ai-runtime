@@ -11,7 +11,7 @@ process.env.DATABASE_PATH = join(directory, "test.sqlite");
 process.env.GIT_ACCESS_TOKEN = "test-only";
 process.env.OPERATION_LOG_ENABLED = "false";
 Object.assign(process.env, { TAPD_CLIENT_ID: "test", TAPD_CLIENT_SECRET: "test", TAPD_WORKSPACE_ID: "123",
-  TAPD_WORKSPACES: "123:村财项目,456:产权项目", TAPD_API_BASE: "https://tapd.invalid", WECOM_FILLS_ORIGIN: "http://fills.invalid:6060" });
+  TAPD_WORKSPACES: "123:村财项目,456:产权项目", TAPD_API_BASE: "https://tapd.invalid", WECOM_FORMA_ORIGIN: "http://forma.invalid:6060" });
 const store = await import("./sessionStore.js");
 const { closeDatabase } = await import("../../services/database.js");
 const { createUser } = await import("../../services/auth.js");
@@ -131,18 +131,18 @@ test("the conversation calls one read-only agent with concise, owned task facts"
   assert.deepEqual(result, { text: "还没改，方案在等确认。" });
 });
 
-test("Fills preview reads the fixed page and preserves its source while clarifying a TAPD draft", async t => {
-  const session = store.getSession(options.botId, "fills-group", "alice", options.projectId);
-  const url = "http://fills.invalid:6060/preview?projectId=project-1&versionId=version-1&pageId=page-1";
+test("Forma preview reads the fixed page and preserves its source while clarifying a TAPD draft", async t => {
+  const session = store.getSession(options.botId, "forma-group", "alice", options.projectId);
+  const url = "http://forma.invalid:6060/preview?projectId=project-1&versionId=version-1&pageId=page-1";
   const versionPath = "/api/mcp/projects/project-1/versions/version-1";
   const paths: string[] = [];
   t.mock.method(globalThis, "fetch", async (input: string, options: RequestInit) => {
     const request = new URL(input);
-    assert.equal(request.origin, "http://fills.invalid:6060");
+    assert.equal(request.origin, "http://forma.invalid:6060");
     assert.equal(options.redirect, "error");
     paths.push(request.pathname);
     if (request.pathname === versionPath) return Response.json({
-      project: { id: "project-1", name: "Fills 村财原型" }, version: { id: "version-1", name: "1.0" },
+      project: { id: "project-1", name: "Forma 村财原型" }, version: { id: "version-1", name: "1.0" },
       pages: [{ id: "page-1", name: "客户端环境" }, { id: "page-2", name: "另一页面" }],
     });
     assert.equal(request.pathname, `${versionPath}/pages/page-1`);
@@ -161,7 +161,7 @@ test("Fills preview reads the fixed page and preserves its source while clarifyi
   const message = `按这个原型创建 TAPD 需求 [${url}](${url.replace(/&/g, "\\&")})`;
   const run = (text: string, current: boolean) => runDirectConversation(session, options.projectId, text, [],
     async (_cwd, input) => {
-      const data = JSON.parse(input).fillsPrototype;
+      const data = JSON.parse(input).formaPrototype;
       assert.equal(data.current, current);
       assert.equal(data.data.page.name, "客户端环境");
       assert.equal(data.data.version.id, "version-1");
@@ -182,17 +182,26 @@ test("Fills preview reads the fixed page and preserves its source while clarifyi
   assert.deepEqual(paths, [versionPath, `${versionPath}/pages/page-1`, versionPath, `${versionPath}/pages/page-1`]);
 });
 
-test("untrusted and draft Fills links are rejected before any fetch or proposal", async t => {
-  const session = store.getSession(options.botId, "fills-invalid", "alice", options.projectId);
+test("untrusted and draft Forma links are rejected before any fetch or proposal", async t => {
+  const session = store.getSession(options.botId, "forma-invalid", "alice", options.projectId);
   const fetcher = t.mock.method(globalThis, "fetch", async () => assert.fail("must not fetch"));
+  const run = (text: string) => runDirectConversation(session, options.projectId, text, [],
+    async () => assert.fail("must not invoke the agent"), prepareFixtureRepository);
   for (const [url, reason] of [
     ["http://other.invalid:6060/preview?projectId=p&versionId=v&pageId=a", /不属于/],
-    ["http://fills.invalid:6060/preview?projectId=p&pageId=a", /固定版本/],
-    ["http://fills.invalid:6060/preview?projectId=p&versionId=v&pageId=%2e%2e", /固定版本/],
+    ["http://forma.invalid:6060/preview?projectId=p&versionId=v&pageId=%2e%2e", /固定版本/],
   ] as const) {
-    await assert.rejects(runDirectConversation(session, options.projectId, `按这个原型创建需求 ${url}`, [],
-      async () => assert.fail("must not invoke the agent"), prepareFixtureRepository), reason);
+    const answer = await run(`按这个原型创建需求 ${url}`);
+    assert.match(answer.text, reason);
+    assert.equal(answer.proposal, undefined);
   }
+  const draft = "按这个原型创建需求 http://forma.invalid:6060/preview?projectId=p&pageId=a";
+  const answer = await run(draft);
+  assert.match(answer.text, /Forma 链接打开的是工作草稿.*版本管理.*查看版本/);
+  assert.equal(answer.proposal, undefined);
+  store.recordChatExchange(session, draft, answer.text);
+  assert.deepEqual(await run("这个就是啊"), answer);
+  assert.deepEqual(await run("再试试"), answer);
   assert.equal(fetcher.mock.callCount(), 0);
 });
 

@@ -3,7 +3,7 @@ import { z } from "zod";
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const SOURCE_ID = /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,199}$/;
 
-export class FillsReadError extends Error {}
+class FormaReadError extends Error {}
 
 const namedItem = z.object({ id: z.string(), name: z.string() });
 const versionSchema = z.object({
@@ -63,17 +63,20 @@ function findPreviewUrls(text: string): URL[] {
 }
 
 function readTarget(urls: URL[], configuredOrigin: string | undefined) {
-  if (urls.length > 1) throw new FillsReadError("请一次发一个 Fills 原型页面链接，避免混用页面。");
+  if (urls.length > 1) throw new FormaReadError("请一次发一个 Forma 原型页面链接，避免混用页面。");
   const [url] = urls;
-  if (!configuredOrigin) throw new FillsReadError("小迪尚未配置 Fills 原型服务，请联系管理员。");
+  if (!configuredOrigin) throw new FormaReadError("小迪尚未配置 Forma 原型服务，请联系管理员。");
   const origin = new URL(configuredOrigin).origin;
   if (url.origin !== origin || url.username || url.password) {
-    throw new FillsReadError("这个链接不属于小迪已配置的 Fills 服务，请复制该服务的固定版本预览链接。");
+    throw new FormaReadError("这个链接不属于小迪已配置的 Forma 服务，请复制该服务的固定版本预览链接。");
+  }
+  if (!url.searchParams.has("versionId")) {
+    throw new FormaReadError("这条 Forma 链接打开的是工作草稿，地址里没有固定版本号。请在 Forma 的「版本管理」里找到对应版本，点「⋮ → 查看版本」，打开目标页面后复制地址。如果要读取草稿里的最新改动，请先点「确认新的迭代版本」。");
   }
   function id(key: string) {
     const values = url.searchParams.getAll(key);
     if (values.length !== 1 || !SOURCE_ID.test(values[0])) {
-      throw new FillsReadError("请在 Fills 打开固定版本里的目标页面，再复制完整预览链接。");
+      throw new FormaReadError("请在 Forma 打开固定版本里的目标页面，再复制完整预览链接。");
     }
     return values[0];
   }
@@ -92,8 +95,8 @@ async function readJson(url: string): Promise<unknown> {
   const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(8_000) });
   if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("application/json")) {
     await response.body?.cancel();
-    if (response.status === 404) throw new FillsReadError("Fills 找不到这个固定版本或页面，请核对链接。");
-    throw new FillsReadError("Fills 的固定版本读取接口不可用，请联系管理员检查原型服务。");
+    if (response.status === 404) throw new FormaReadError("Forma 找不到这个固定版本或页面，请核对链接。");
+    throw new FormaReadError("Forma 的固定版本读取接口不可用，请联系管理员检查原型服务。");
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -105,7 +108,7 @@ async function readJson(url: string): Promise<unknown> {
       size += chunk.value.byteLength;
       if (size > MAX_RESPONSE_BYTES) {
         await reader.cancel();
-        throw new FillsReadError("这个 Fills 页面数据过大，请提供范围更小的原型页面。");
+        throw new FormaReadError("这个 Forma 页面数据过大，请提供范围更小的原型页面。");
       }
       chunks.push(chunk.value);
     }
@@ -142,7 +145,7 @@ async function readPrototype(urls: URL[], configuredOrigin: string | undefined) 
     const { project, version, pages } = versionSchema.parse(metadata);
     const page = pages.find(item => item.id === target.pageId);
     if (project.id !== target.projectId || version.id !== target.versionId || !page) {
-      throw new FillsReadError("Fills 返回的项目、版本或页面与链接不符，请核对链接。");
+      throw new FormaReadError("Forma 返回的项目、版本或页面与链接不符，请核对链接。");
     }
     const { document } = documentSchema.parse(pageData);
     const elements = document.elements.map(({ component, actionText, ...element }) => ({
@@ -161,21 +164,19 @@ async function readPrototype(urls: URL[], configuredOrigin: string | undefined) 
       elements: withinBudget(elements, 28_000),
     };
   } catch (error) {
-    if (error instanceof FillsReadError) throw error;
-    throw new FillsReadError("这次没能读取 Fills 原型，请检查原型服务、网络和预览链接后再试。", { cause: error });
+    if (error instanceof FormaReadError) throw error;
+    throw new FormaReadError("这次没能读取 Forma 原型，请检查原型服务、网络和预览链接后再试。", { cause: error });
   }
 }
 
 export async function readConversationPrototype(message: string, recentUserMessages: string[], configuredOrigin: string | undefined) {
   const current = findPreviewUrls(message);
-  if (current.length) return { data: await readPrototype(current, configuredOrigin), current: true };
-  for (const text of recentUserMessages) {
-    const previous = findPreviewUrls(text);
-    if (!previous.length) continue;
-    try { return { data: await readPrototype(previous, configuredOrigin), current: false }; }
-    catch (error) {
-      if (!(error instanceof FillsReadError)) throw error;
-      return { issue: error.message, current: false };
-    }
+  const urls = current.length ? current : recentUserMessages.map(findPreviewUrls).find(links => links.length > 0);
+  if (!urls) return;
+  const isCurrent = current.length > 0;
+  try { return { data: await readPrototype(urls, configuredOrigin), current: isCurrent }; }
+  catch (error) {
+    if (!(error instanceof FormaReadError)) throw error;
+    return { issue: error.message, current: isCurrent };
   }
 }
