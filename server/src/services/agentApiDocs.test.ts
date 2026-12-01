@@ -51,7 +51,7 @@ test("analysis/execution snapshots refresh unchanged endpoints, include fields/m
       assert.equal(detail.operation.parameters[0].name, "regionId");
       assert.equal(detail.schemas["#/definitions/Row"].properties.incomeAmount.description, "收入发生额");
       assert.deepEqual(detail.schemas["#/definitions/Query"].properties.amountCheck.enum, ["match", "mismatch"]);
-      assert.match(second.context, /故障服务：HTTP 503/);
+      assert.ok(second.context.includes("故障服务：/v2/api-docs：HTTP 503；/v3/api-docs：HTTP 503"));
       const script = join(dirname(current.path), "api-doc-query.cjs");
       const run = promisify(execFile);
       const result = JSON.parse((await run(process.execPath, [script, "search", "发生额"])).stdout);

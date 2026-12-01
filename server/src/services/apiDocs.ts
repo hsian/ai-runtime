@@ -14,6 +14,7 @@ interface Source { name: string; url: string }
 export interface SourceResult { name: string; count: number; error?: string }
 
 const CACHE_MS = 10 * 60_000;
+const DOC_DOWNLOAD_TIMEOUT_MS = 30_000;
 let cache: { expiresAt: number; endpoints: ApiDocEndpoint[]; sources: SourceResult[]; documents: Map<string, Record<string, unknown>> } | undefined;
 let pending: Promise<NonNullable<typeof cache>> | undefined;
 
@@ -41,7 +42,17 @@ function headers(): HeadersInit {
 }
 
 async function getJson(url: string): Promise<Record<string, unknown>> {
-  const response = await fetch(url, { headers: headers(), signal: AbortSignal.timeout(12_000) });
+  const signal = AbortSignal.timeout(DOC_DOWNLOAD_TIMEOUT_MS);
+  try {
+    return await readJson(url, signal);
+  } catch (error) {
+    if (signal.aborted) throw new Error(`文档下载超时（${DOC_DOWNLOAD_TIMEOUT_MS / 1000} 秒）`);
+    throw error;
+  }
+}
+
+async function readJson(url: string, signal: AbortSignal): Promise<Record<string, unknown>> {
+  const response = await fetch(url, { headers: headers(), signal });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   if (response.headers.get("content-type")?.includes("text/html")) throw new Error("返回了登录页或 HTML，需确认文档鉴权方式");
   const body = await response.text();
@@ -110,15 +121,18 @@ async function loadSource(source: Source): Promise<{ endpoints: ApiDocEndpoint[]
   const original = new URL(source.url);
   const directJson = /\/(v2|v3)\/api-docs(?:$|\/)/.test(original.pathname) || original.pathname.endsWith(".json");
   const candidates = directJson ? [source.url] : [new URL("v2/api-docs", root).href, new URL("v3/api-docs", root).href];
-  let lastError = "未找到 OpenAPI JSON";
+  const errors: string[] = [];
   for (const candidate of candidates) {
     try {
       const document = await getJson(candidate);
       return { endpoints: extractEndpoints(document, source, pageUrl), document };
     }
-    catch (error) { lastError = error instanceof Error ? error.message : String(error); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`${new URL(candidate).pathname}：${message}`);
+    }
   }
-  throw new Error(lastError);
+  throw new Error(errors.join("；"));
 }
 
 async function refresh() {
