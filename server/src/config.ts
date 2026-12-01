@@ -102,6 +102,8 @@ const envSchema = z.object({
     .default("false"),
   WEB_DIST_DIR: z.string().default("../web/dist"),
   TAPD_API_BASE: z.string().url().default("https://api.tapd.cn"),
+  WECOM_FILLS_ORIGIN: z.preprocess(value => value === "" ? undefined : value,
+    z.string().trim().url().regex(/^https?:\/\/[^/\\@\s?#]+\/?$/i, "请填写 Fills 服务根地址").optional()),
   TAPD_CLIENT_ID: z.string().optional(),
   TAPD_CLIENT_SECRET: z.string().optional(),
   TAPD_WORKSPACE_ID: z.string().optional(),

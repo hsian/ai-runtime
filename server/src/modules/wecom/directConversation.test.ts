@@ -11,7 +11,7 @@ process.env.DATABASE_PATH = join(directory, "test.sqlite");
 process.env.GIT_ACCESS_TOKEN = "test-only";
 process.env.OPERATION_LOG_ENABLED = "false";
 Object.assign(process.env, { TAPD_CLIENT_ID: "test", TAPD_CLIENT_SECRET: "test", TAPD_WORKSPACE_ID: "123",
-  TAPD_WORKSPACES: "123:村财项目,456:产权项目", TAPD_API_BASE: "https://tapd.invalid" });
+  TAPD_WORKSPACES: "123:村财项目,456:产权项目", TAPD_API_BASE: "https://tapd.invalid", WECOM_FILLS_ORIGIN: "http://fills.invalid:6060" });
 const store = await import("./sessionStore.js");
 const { closeDatabase } = await import("../../services/database.js");
 const { createUser } = await import("../../services/auth.js");
@@ -129,6 +129,71 @@ test("the conversation calls one read-only agent with concise, owned task facts"
     }, prepareFixtureRepository);
   assert.equal(calls, 1);
   assert.deepEqual(result, { text: "还没改，方案在等确认。" });
+});
+
+test("Fills preview reads the fixed page and preserves its source while clarifying a TAPD draft", async t => {
+  const session = store.getSession(options.botId, "fills-group", "alice", options.projectId);
+  const url = "http://fills.invalid:6060/preview?projectId=project-1&versionId=version-1&pageId=page-1";
+  const versionPath = "/api/mcp/projects/project-1/versions/version-1";
+  const paths: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, options: RequestInit) => {
+    const request = new URL(input);
+    assert.equal(request.origin, "http://fills.invalid:6060");
+    assert.equal(options.redirect, "error");
+    paths.push(request.pathname);
+    if (request.pathname === versionPath) return Response.json({
+      project: { id: "project-1", name: "Fills 村财原型" }, version: { id: "version-1", name: "1.0" },
+      pages: [{ id: "page-1", name: "客户端环境" }, { id: "page-2", name: "另一页面" }],
+    });
+    assert.equal(request.pathname, `${versionPath}/pages/page-1`);
+    return Response.json({ document: {
+      elements: [
+        { id: "open", name: "新增按钮", kind: "button", action: "modal", modalId: "edit" },
+        { id: "name", name: "环境名称", kind: "input", parentId: "edit", required: true },
+        { id: "list", name: "环境列表", kind: "table", table: {
+          columns: [{ key: "name", title: "环境名称" }], rows: [{ name: "模拟记录不进入提示" }],
+        }, component: { src: "data:image/png;base64,不读取原型图片" } },
+      ],
+      dialogs: [{ id: "edit", title: "新增环境" }],
+      annotations: [{ id: "note", title: "校验", content: "环境名称不能为空", dialogId: "edit" }],
+    } });
+  });
+  const message = `按这个原型创建 TAPD 需求 [${url}](${url.replace(/&/g, "\\&")})`;
+  const run = (text: string, current: boolean) => runDirectConversation(session, options.projectId, text, [],
+    async (_cwd, input) => {
+      const data = JSON.parse(input).fillsPrototype;
+      assert.equal(data.current, current);
+      assert.equal(data.data.page.name, "客户端环境");
+      assert.equal(data.data.version.id, "version-1");
+      assert.equal(data.data.elements.items[0].modalId, "edit");
+      assert.equal(data.data.annotations.items[0].content, "环境名称不能为空");
+      assert.doesNotMatch(input, /模拟记录不进入提示|不读取原型图片|另一页面/);
+      return { summary: `XIAODI_PROPOSAL ${JSON.stringify({
+        action: "create_story", title: "客户端环境管理", usePrototype: true,
+        description: "新增环境时校验环境名称", ...(!current ? { workspaceId: "123" } : {}),
+      })}` };
+    }, prepareFixtureRepository);
+  const original = await run(message, true);
+  assert.equal(original.proposal?.action, "create_story");
+  store.recordChatExchange(session, message, "请补充 TAPD 项目。");
+  const followUp = await run("村财项目", false);
+  assert.deepEqual(followUp.proposal, { action: "create_story", title: "客户端环境管理", workspaceId: "123",
+    usePrototype: true, description: `新增环境时校验环境名称\n\n原型来源：${url}` });
+  assert.deepEqual(paths, [versionPath, `${versionPath}/pages/page-1`, versionPath, `${versionPath}/pages/page-1`]);
+});
+
+test("untrusted and draft Fills links are rejected before any fetch or proposal", async t => {
+  const session = store.getSession(options.botId, "fills-invalid", "alice", options.projectId);
+  const fetcher = t.mock.method(globalThis, "fetch", async () => assert.fail("must not fetch"));
+  for (const [url, reason] of [
+    ["http://other.invalid:6060/preview?projectId=p&versionId=v&pageId=a", /不属于/],
+    ["http://fills.invalid:6060/preview?projectId=p&pageId=a", /固定版本/],
+    ["http://fills.invalid:6060/preview?projectId=p&versionId=v&pageId=%2e%2e", /固定版本/],
+  ] as const) {
+    await assert.rejects(runDirectConversation(session, options.projectId, `按这个原型创建需求 ${url}`, [],
+      async () => assert.fail("must not invoke the agent"), prepareFixtureRepository), reason);
+  }
+  assert.equal(fetcher.mock.callCount(), 0);
 });
 
 test("the same work-only policy sees the latest message and context in one agent call", async () => {
