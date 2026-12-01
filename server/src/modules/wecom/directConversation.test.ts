@@ -10,8 +10,11 @@ const directory = mkdtempSync(join(tmpdir(), "wecom-direct-"));
 process.env.DATABASE_PATH = join(directory, "test.sqlite");
 process.env.GIT_ACCESS_TOKEN = "test-only";
 process.env.OPERATION_LOG_ENABLED = "false";
+Object.assign(process.env, { TAPD_CLIENT_ID: "test", TAPD_CLIENT_SECRET: "test", TAPD_WORKSPACE_ID: "123",
+  TAPD_WORKSPACES: "123:村财项目,456:产权项目", TAPD_API_BASE: "https://tapd.invalid" });
 const store = await import("./sessionStore.js");
 const { closeDatabase } = await import("../../services/database.js");
+const { createUser } = await import("../../services/auth.js");
 const { createJob, getJob, updateJob } = await import("../../services/jobStore.js");
 const { appendJobEvent } = await import("../../services/jobEvents.js");
 const { getProject } = await import("../../services/projectRegistry.js");
@@ -32,6 +35,76 @@ function callback(taskId: string, sender = "alice", target = "alice", key = "con
     chatid: target, from: { userid: sender }, msgtype: "event",
     event: { eventtype: EventType.TemplateCardEvent, task_id: taskId, event_key: `${key}_${taskId}` } };
 }
+
+test("a natural-language request can be clarified and creates exactly one TAPD story after its requester confirms", { timeout: 7000 }, async (t) => {
+  createUser({ username: "story-author", displayName: "测试作者", tapdOwnerName: "TAPD作者", password: "test-only", role: "member" });
+  const settings = { ...options, workbenchRecipients: { "story-author": "alice" }, codeAllowedUserIds: [] };
+  const posts: Record<string, string>[] = [];
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    assert.equal(input.hostname, "tapd.invalid");
+    assert.equal(init.method, "POST");
+    if (input.pathname === "/tokens/request_token") {
+      return Response.json({ status: 1, data: { access_token: "test", expires_in: 3600 } });
+    }
+    assert.equal(input.pathname, "/stories");
+    posts.push(Object.fromEntries(new URLSearchParams(String(init.body))));
+    return Response.json({ status: 1, data: { Story: { id: "1012345678901234567" } } });
+  });
+
+  let finishClarification!: (text: string) => void;
+  const clarification = new Promise<string>(resolve => { finishClarification = resolve; });
+  let finishCard!: (card: TemplateCard) => void;
+  const cardSent = new Promise<TemplateCard>(resolve => { finishCard = resolve; });
+  let finishNotice!: (text: string) => void;
+  const notice = new Promise<string>(resolve => { finishNotice = resolve; });
+  const fake = {
+    async replyStream(frame: MessageFrame, _stream: string, text: string, finish: boolean) {
+      if (frame.headers.req_id === "story-request" && finish) finishClarification(text);
+    },
+    async replyTemplateCard(frame: MessageFrame, card: TemplateCard) {
+      assert.equal(frame.headers.req_id, "story-project");
+      finishCard(card);
+    },
+    async updateTemplateCard(_frame: unknown, card: TemplateCard) {
+      assert.match(card.sub_title_text!, /已确认创建/);
+    },
+    async sendMessage(target: string, payload: { markdown: { content: string } }) {
+      assert.equal(target, "alice");
+      finishNotice(payload.markdown.content);
+    },
+  } as unknown as WSClient;
+  const handler = createDirectMessageHandler(fake, settings, undefined, (session, project, text, attachments) =>
+    runDirectConversation(session, project, text, attachments, async (_cwd, input, _context, _event, request) => {
+      assert.match(request!.systemPrompt!, /帮我在村财项目提个需求/);
+      const payload = JSON.parse(input);
+      assert.ok(payload.tapdWorkspaces.some((workspace: { id: string }) => workspace.id === "123"));
+      const firstMessage = text === "帮我提个需求，导出时按日期筛选";
+      if (!firstMessage) assert.match(JSON.stringify(payload.history), /导出时按日期筛选.*请补充TAPD 项目/);
+      const proposal = { action: "create_story", title: "导出增加日期筛选",
+        description: "支持金额 < 100\n并按日期筛选", ...(firstMessage ? {} : { workspaceId: "123" }) };
+      return { summary: `XIAODI_PROPOSAL ${JSON.stringify(proposal)}` };
+    }, prepareFixtureRepository));
+  const send = (msgid: string, content: string) => handler.handle({ headers: { req_id: msgid }, body: {
+    aibotid: options.botId, msgid, chattype: "single", from: { userid: "alice" }, msgtype: "text", text: { content },
+  } } as MessageFrame);
+  const click = (cardId: string, sender = "alice") => handler.handleConfirmation({
+    headers: { req_id: "story-confirm" }, body: callback(cardId, sender),
+  });
+  try {
+    send("story-request", "帮我提个需求，导出时按日期筛选");
+    assert.match(await clarification, /请补充TAPD 项目.*\n可选项目：.*村财项目/);
+    send("story-project", "村财项目");
+    const card = await cardSent;
+    assert.equal(card.main_title?.title, "确认创建 TAPD 需求");
+    assert.deepEqual(posts, []);
+    await click(card.task_id!, "bob");
+    assert.deepEqual(posts, []);
+    await Promise.all([click(card.task_id!), click(card.task_id!)]);
+    assert.match(await notice, /TAPD 需求已创建。\n\[打开需求\]\(https:\/\/www\.tapd\.cn\/tapd_fe\/123\/story\/detail\/1012345678901234567\)/);
+    assert.deepEqual(posts, [{ workspace_id: "123", name: "导出增加日期筛选", creator: "TAPD作者",
+      description: "支持金额 &lt; 100<br>并按日期筛选" }]);
+  } finally { handler.stop(); }
+});
 
 test("the conversation calls one read-only agent with concise, owned task facts", async () => {
   const session = store.getSession(options.botId, "direct-group", "alice", options.projectId);

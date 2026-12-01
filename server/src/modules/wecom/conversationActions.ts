@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { EventMessage, TemplateCard } from "@wecom/aibot-node-sdk";
+import { getTapdConfig, isTapdConfigured } from "../../config.js";
 import { getDatabase } from "../../services/database.js";
 import { cancelOwnedJob, executePlannedJob } from "../../services/jobActions.js";
 import { getJobEvents } from "../../services/jobEvents.js";
 import { createJob, getJob, updateJob } from "../../services/jobStore.js";
 import { getProject } from "../../services/projectRegistry.js";
 import { logOperation } from "../../services/operationLog.js";
+import { createStory } from "../../services/tapd/tapdClient.js";
 import { requestTaskMerge } from "../../services/taskOperations.js";
 import type { Job } from "../../types.js";
 import type { WecomConfig } from "./config.js";
@@ -14,10 +16,23 @@ import { canModifyCode } from "./permissions.js";
 import { ReleaseBranchNotFoundError, releaseConversationJob } from "./releaseMerge.js";
 import { bindJob, getBinding, getSession } from "./sessionStore.js";
 import type { WecomSession } from "./types.js";
+import { accountForSender } from "./workbenchBridge.js";
 
 const CONFIRMATION_KEY = "confirm";
 const CANCEL_KEY = "cancel";
 const CONFIRMATION_TTL_MS = 10 * 60_000;
+
+interface PendingConfirmation {
+  session: WecomSession;
+  projectId: string;
+  proposal: ConversationProposal;
+  expires: number;
+  plan?: string;
+  commit?: string;
+  branch?: string;
+  startedJobId?: string;
+  creator?: { accountId: string; name: string };
+}
 
 export function readConfirmationClick(event: EventMessage) {
   if (event.event?.eventtype !== "template_card_event") return;
@@ -56,12 +71,50 @@ export function createConversationActions(options: WecomConfig, operations: {
   cancelOwnedJob?: typeof cancelOwnedJob;
   releaseConversationJob?: typeof releaseConversationJob;
 } = { executePlannedJob, requestTaskMerge }, now = Date.now) {
-  const pending = new Map<string, { session: WecomSession; projectId: string; proposal: ConversationProposal; expires: number;
-    plan?: string; commit?: string; branch?: string; startedJobId?: string }>();
+  const pending = new Map<string, PendingConfirmation>();
   const releasesInFlight = new Set<string>();
+
+  function offerCard(item: Omit<PendingConfirmation, "expires">, text: string, title: string, desc: string, button: string) {
+    for (const [key, value] of pending) {
+      if (value.startedJobId) {
+        const status = getJob(value.startedJobId)?.status;
+        if (status !== "pending" && status !== "running") pending.delete(key);
+      } else if (value.expires <= now() || value.session.session_key === item.session.session_key) pending.delete(key);
+    }
+    const id = randomUUID();
+    pending.set(id, { ...item, session: { ...item.session }, expires: now() + CONFIRMATION_TTL_MS });
+    const card: TemplateCard = {
+      card_type: "button_interaction", task_id: id,
+      main_title: { title, desc: desc.slice(0, 30) },
+      button_list: [
+        { text: button, style: 1, key: `${CONFIRMATION_KEY}_${id}` },
+        { text: "取消", style: 2, key: `${CANCEL_KEY}_${id}` },
+      ],
+    };
+    return { text, card };
+  }
 
   return {
     offer(session: WecomSession, projectId: string, proposal: ConversationProposal, message = ""): { card?: TemplateCard; text: string } {
+      if (proposal.action === "create_story") {
+        for (const [id, item] of pending) {
+          if (item.session.session_key === session.session_key && item.proposal.action === "create_story") pending.delete(id);
+        }
+        const account = accountForSender(options, session.user_id);
+        const creator = account?.tapd_owner_name.trim();
+        if (!account || !creator) return { text: "请先将企微身份绑定到有效的工作台账号，再创建 TAPD 需求。" };
+        if (!isTapdConfigured()) return { text: "服务端尚未配置 TAPD，请联系管理员。" };
+        const { workspaces } = getTapdConfig();
+        const workspace = workspaces.find(item => item.id === proposal.workspaceId);
+        if (!workspace || !proposal.title) {
+          const missing = [!workspace && "TAPD 项目", !proposal.title && "标题或具体需求内容"].filter(Boolean);
+          const choices = workspace ? "" : `\n可选项目：${workspaces.map(item => `${item.name || item.id}（${item.id}）`).join("、")}`;
+          return { text: `请补充${missing.join("和")}。${choices}` };
+        }
+        const text = `**待确认的 TAPD 需求**\n\n项目：${workspace.name || workspace.id}（${workspace.id}）\n创建人：${creator}\n标题：${proposal.title}\n\n描述：\n${proposal.description || "未填写"}`;
+        return offerCard({ session, projectId, proposal, creator: { accountId: account.id, name: creator } },
+          text, "确认创建 TAPD 需求", proposal.title, "创建");
+      }
       if (!canModifyCode(options, session.user_id)) return { text: "当前账号没有代码执行或合并权限。" };
       const draft = proposal.action === "change";
       const release = proposal.action === "release";
@@ -86,32 +139,18 @@ export function createConversationActions(options: WecomConfig, operations: {
         || !commit || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) : job.status !== "awaiting_confirm" || !plan))) {
         return { text: "这个任务现在不能执行该操作，请确认任务和当前状态。" };
       }
-      const id = randomUUID();
-      for (const [key, value] of pending) {
-        if (value.startedJobId) {
-          const status = getJob(value.startedJobId)?.status;
-          if (status !== "pending" && status !== "running") pending.delete(key);
-        } else if (value.expires <= now() || value.session.session_key === session.session_key) pending.delete(key);
-      }
-      pending.set(id, { session: { ...session }, projectId, proposal, expires: now() + CONFIRMATION_TTL_MS, plan, commit, branch });
       const title = release ? "确认合并到指定分支" : merge ? "确认合并" : "确认执行";
       const target = draft ? plan!.slice(0, 100) : job!.prompt.slice(0, 80);
       const text = merge ? `待确认：将「${target}」的提交 \`${commit!.slice(0, 12)}\` 合并到 \`${branch}\`。`
         : `**待确认的修改范围**\n\n${plan}${project.autoMerge ? `\n\n执行成功后会自动合并到 \`${project.defaultBranch}\`。` : ""}`;
-      return { text, card: {
-        card_type: "button_interaction", task_id: id,
-        main_title: { title, desc: (merge ? `${commit!.slice(0, 12)} → ${branch}` : target).slice(0, 30) },
-        button_list: [
-          { text: merge ? "确认合并" : title, style: 1, key: `${CONFIRMATION_KEY}_${id}` },
-          { text: "取消", style: 2, key: `${CANCEL_KEY}_${id}` },
-        ],
-      } };
+      return offerCard({ session, projectId, proposal, plan, commit, branch }, text, title,
+        merge ? `${commit!.slice(0, 12)} → ${branch}` : target, merge ? "确认合并" : title);
     },
     clear() { pending.clear(); },
     discard(id: string) { pending.delete(id); },
     confirm(event: EventMessage, onIgnored?: (reason: string) => void,
       onStarted?: (jobId: string, target: string) => void,
-      onRelease?: (target: string, completion: Promise<string>) => void): string | Promise<void> | undefined {
+      onCompletion?: (target: string, completion: Promise<string>) => void): string | Promise<void> | undefined {
       const ignore = (reason: string) => { onIgnored?.(reason); return undefined; };
       if (event.event?.eventtype !== "template_card_event") return ignore("unexpected_event");
       if (event.aibotid && event.aibotid !== options.botId) return ignore("bot_mismatch");
@@ -148,10 +187,33 @@ export function createConversationActions(options: WecomConfig, operations: {
       }
       pending.delete(id);
       if (item.expires <= now()) return "这张确认卡已过期，请重新说明要处理的事项。";
+      const { projectId, proposal } = item;
+      if (proposal.action === "create_story") {
+        if (action === CANCEL_KEY) return "已取消创建 TAPD 需求。";
+        const account = accountForSender(options, sender);
+        const creator = item.creator;
+        if (!creator || account?.id !== creator.accountId || account.tapd_owner_name.trim() !== creator.name) {
+          return "工作台账号绑定已变更，请重新发起创建需求。";
+        }
+        const session = getSession(options.botId, target, sender, projectId);
+        if (session.conversation_id !== item.session.conversation_id) return "当前话题已变更，请重新发起创建需求。";
+        const { workspaceId, title, description } = proposal;
+        if (!workspaceId || !title) return "需求草稿缺少项目或标题，请重新发起创建需求。";
+        const log = { action: "wecom_create_tapd_story", ownerId: session.owner_id, workspaceId };
+        const completion = Promise.resolve().then(async () => {
+          const story = await createStory({ workspaceId, title, description, creator: creator.name });
+          logOperation({ ...log, status: "success", tapdItemId: story.id });
+          return `TAPD 需求已创建。\n[打开需求](https://www.tapd.cn/tapd_fe/${workspaceId}/story/detail/${story.id})`;
+        }).catch(error => {
+          logOperation({ ...log, status: "failed", error: String(error) });
+          return "这次未能确认 TAPD 需求是否创建成功，请在 TAPD 核对后再试，避免重复创建。";
+        });
+        onCompletion?.(target, completion);
+        return "已确认创建，结果稍后通知你。";
+      }
       if (action === CANCEL_KEY) return item.proposal.action === "merge" || item.proposal.action === "release"
         ? "已取消本次确认，没有开始合并。" : "已取消本次确认，没有开始执行。";
       if (!canModifyCode(options, sender)) return "当前账号没有代码执行或合并权限。";
-      const { projectId, proposal } = item;
       const session = getSession(options.botId, target, sender, projectId);
       if (session.conversation_id !== item.session.conversation_id) return "当前话题已变更，请重新确认操作。";
       const project = getProject(projectId);
@@ -186,7 +248,7 @@ export function createConversationActions(options: WecomConfig, operations: {
           logOperation({ action: "wecom_release_merge", status: "failed", jobId: job.jobId, targetBranch, error: String(error) });
           return error instanceof ReleaseBranchNotFoundError ? error.message : `合并到 ${targetBranch} 未完成，请查看任务或服务日志。`;
         }).finally(() => { releasesInFlight.delete(key); });
-        onRelease?.(target, completion);
+        onCompletion?.(target, completion);
         return `已确认合并到 ${targetBranch}，结果稍后通知你。`;
       }
       if (proposal.action === "merge") {

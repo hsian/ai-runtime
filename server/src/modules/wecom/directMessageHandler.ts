@@ -49,13 +49,13 @@ export function createDirectMessageHandler(client: WSClient, options: WecomConfi
       logOperation({ action: "wecom_confirmation", status: "started" });
       let text: string | undefined;
       let started: { jobId: string; target: string } | undefined;
-      let release: { target: string; completion: Promise<string> } | undefined;
+      let followUp: { target: string; completion: Promise<string> } | undefined;
       try {
         const result = actions.confirm(frame.body, reason => {
           console.info(`[WeCom] 未处理确认卡：${reason}`);
           logOperation({ action: "wecom_confirmation", status: "cancelled", message: reason });
         }, (jobId, target) => { started = { jobId, target }; },
-        (target, completion) => { release = { target, completion }; });
+        (target, completion) => { followUp = { target, completion }; });
         if (typeof result === "string") text = result;
         else if (result) await result;
       }
@@ -73,7 +73,7 @@ export function createDirectMessageHandler(client: WSClient, options: WecomConfi
       if (text && frame.body.event.eventtype === "template_card_event") {
         if (button) takeCardStream(button.id);
         const event = frame.body;
-        const target = release?.target ?? (event.chattype === "single" ? event.from.userid : event.chatid ?? event.from.userid);
+        const target = followUp?.target ?? (event.chattype === "single" ? event.from.userid : event.chatid ?? event.from.userid);
         const cardId = click?.taskId || button?.id;
         const acknowledgement = client.updateTemplateCard(frame, { card_type: "text_notice", task_id: cardId,
           main_title: { title: "任务确认", desc: text.slice(0, 30) }, sub_title_text: text })
@@ -81,11 +81,11 @@ export function createDirectMessageHandler(client: WSClient, options: WecomConfi
             logOperation({ action: "wecom_confirmation_card_update", status: "failed", error: String(error) });
             if (target) await client.sendMessage(target, { msgtype: "markdown", markdown: { content: text } });
           }).catch(() => console.warn("[WeCom] 确认回复发送失败"));
-        if (release) {
-          const result = release;
+        if (followUp) {
+          const result = followUp;
           void acknowledgement.then(() => result.completion).then(async content => {
             if (!stopped) await client.sendMessage(result.target, { msgtype: "markdown", markdown: { content } });
-          }).catch(error => logOperation({ action: "wecom_release_notice", status: "failed", error: String(error) }));
+          }).catch(error => logOperation({ action: "wecom_confirmation_notice", status: "failed", error: String(error) }));
         }
       }
     },
@@ -160,7 +160,8 @@ export function createDirectMessageHandler(client: WSClient, options: WecomConfi
           if (stopped) return;
           const action = result.proposal ? actions.offer(session, projectId, result.proposal, message) : undefined;
           const text = [result.text, action?.text].filter(Boolean).join("\n\n");
-          recordChatExchange(session, message, result.text, "conversation", false);
+          recordChatExchange(session, message, result.proposal?.action === "create_story" ? action?.text : result.text,
+            "conversation", false);
           const cardId = action?.card?.task_id;
           const ready = send(text, action?.card);
           if (cardId) {

@@ -60,7 +60,7 @@ function targetForAccount(options: WecomConfig, account: Account): string | unde
   return targets.length === 1 ? targets[0] : undefined;
 }
 
-function accountForSender(options: WecomConfig, sender: string): Account | undefined {
+export function accountForSender(options: WecomConfig, sender: string): Account | undefined {
   const accounts = getDatabase().prepare("SELECT id, username, display_name, tapd_owner_name FROM users WHERE enabled = 1")
     .all() as Account[];
   const matches = accounts.filter(account => targetForAccount(options, account) === sender);

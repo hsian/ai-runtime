@@ -146,6 +146,14 @@ repeated job submission.
 
 ## TAPD links
 
+### 从企微创建需求
+
+对小迪说「帮我在村财项目提个需求，导出明细时增加日期筛选」。小迪会展示项目、创建人、标题和描述，发消息的人点击「创建」后才会提交，成功后会收到 TAPD 需求链接。缺少项目或标题时，可以在同一会话中补充。
+
+企微身份沿用工作台账号绑定，创建人取该账号配置的 TAPD 姓名。目标项目需在服务端配置的 TAPD 项目列表中，部署使用的 TAPD 凭据需具备该项目的需求创建权限。
+
+### 读取已有条目
+
 Send one TAPD story/task/bug detail link, optionally with a question or change
 request. Bare links read and associate the material, then ask whether to analyze
 or implement; the material itself never authorizes a plan or execution.

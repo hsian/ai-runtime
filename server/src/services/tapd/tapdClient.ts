@@ -289,6 +289,27 @@ export async function listStoryTasks(storyId: string, workspaceId: string, cfg: 
   return fetchAllPages<TapdTask>(cfg, "/tasks", { workspace_id: workspaceId, story_id: storyId, order: "id ASC" }, "Task");
 }
 
+export async function createStory(
+  input: { workspaceId: string; title: string; description?: string; creator: string },
+  cfg: TapdConfig = getTapdConfig()
+): Promise<TapdStory> {
+  if (!cfg.workspaces.some(workspace => workspace.id === input.workspaceId)) {
+    throw new Error("TAPD 项目未配置");
+  }
+  const body = await tapdPost<{ Story?: TapdStory }>(cfg, "/stories", {
+    workspace_id: input.workspaceId,
+    name: input.title,
+    description: input.description?.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/\r\n?|\n/g, "<br>"),
+    creator: input.creator,
+  });
+  const story = body.data?.Story;
+  if (!story?.id || typeof story.id !== "string" || !/^\d+$/.test(story.id)) {
+    throw new Error("TAPD 未返回有效的需求 ID");
+  }
+  return story;
+}
+
 export async function createBug(
   input: {
     title: string;
